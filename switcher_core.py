@@ -103,6 +103,32 @@ class Variant:
     textures: dict = field(default_factory=dict)   # key -> Path of the _D (diffuse) texture
 
 
+BIKE_PARTS = ("frame", "gear", "handlebar", "wheels")
+SUBCATS = {"Bike": list(BIKE_PARTS)}          # categories that are split into sub-categories
+PICKABLE_KINDS = ("D", "MS", "N", "icon")
+EXCLUSIVE_PAIRS = (("Jersey_Long", "Jersey_Short"), ("Pants", "Shorts"))   # only one of each pair at a time
+
+
+def rival_of(slot: str) -> str | None:
+    """The slot that cannot be worn together with `slot` (Jersey Long <-> Short, Pants <-> Shorts)."""
+    for a, b in EXCLUSIVE_PAIRS:
+        if slot == a:
+            return b
+        if slot == b:
+            return a
+    return None
+
+
+def bike_part_of(filename: str) -> str:
+    """Sort a bike texture into frame / gear / handlebar / wheels by what its file name contains."""
+    low = filename.lower()
+    for part, needles in (("handlebar", ("handlebar", "handle_bar")), ("frame", ("frame",)),
+                          ("wheels", ("wheel",)), ("gear", ("gear",))):
+        if any(n in low for n in needles):
+            return part
+    return "other"
+
+
 @dataclass
 class TexEntry:
     slot: str
@@ -110,6 +136,46 @@ class TexEntry:
     path: Path
     kind: str                 # "D", "MS", "N", "icon" or "other"
     index: int | None = None  # variant number when the filename has one
+    part: str = ""            # Bike only: frame / gear / handlebar / wheels / other
+
+
+@dataclass
+class BuildSel:
+    """One pick in the texture browser: a texture set (D + MS + N + icon of one variant) and the variant
+    number it will be saved as."""
+    slot: str
+    part: str
+    pack: str
+    index: int
+    files: list
+    target: int
+
+
+def is_pickable(e: "TexEntry") -> bool:
+    if e.index is None or e.kind not in PICKABLE_KINDS:
+        return False
+    return e.slot != "Bike" or e.part in BIKE_PARTS
+
+
+def texture_set(entries: list, e: "TexEntry") -> list:
+    """All files that belong to the same variant of the same pack (and bike part) as `e`."""
+    out, seen = [], set()
+    for x in entries:
+        if x.pack == e.pack and x.index == e.index and x.part == e.part and x.kind in PICKABLE_KINDS \
+                and x.kind not in seen:
+            out.append(x)
+            seen.add(x.kind)
+    return out
+
+
+def target_filename(slot: str, part: str, e: "TexEntry", target: int) -> str:
+    ext = e.path.suffix.lower()
+    if e.kind == "icon":
+        m = _ICON_RE.match(e.path.name)
+        return f"{m.group(1) if m else 'icon'}_icon_{target}{ext}"
+    if slot == "Bike":
+        return f"{target}_{part}_{target}_{e.kind}{ext}"
+    return f"{target}_{target}_{e.kind}{ext}"
 
 
 _BIKE_RE = re.compile(r"^(\d+)_(frame|gear|handlebar|wheels)_(\d+)_(D|MS|N)\.png$", re.I)
@@ -363,6 +429,7 @@ class Library:
                 owners = [p for p in packs if rel == p or rel.startswith(p + "/")]
                 pack = max(owners, key=len) if owners else rel
             kind, idx = "other", None
+            part = bike_part_of(f.name) if slot == "Bike" else ""
             m = _ICON_RE.match(f.name)
             if m:
                 kind, idx = "icon", int(m.group(2))
@@ -370,12 +437,29 @@ class Library:
                 m = _BIKE_RE.match(f.name)
                 if m:
                     kind, idx = m.group(4).upper(), int(m.group(1))
+                    part = m.group(2).lower()
                 else:
                     m = _GEAR_RE.match(f.name)
                     if m:
                         kind, idx = m.group(3).upper(), int(m.group(1))
-            out.append(TexEntry(slot, pack, f, kind, idx))
+            out.append(TexEntry(slot, pack, f, kind, idx, part))
         return out
+
+    def build_pack(self, name: str, sels: list) -> dict:
+        """Copy the picked texture sets into a NEW pack called `name` inside each category's library folder,
+        renaming them to the variant number chosen for each pick. Returns {slot: [written files]}."""
+        written: dict[str, list] = {}
+        for sel in sels:
+            base = self.slot_lib_dir(sel.slot)
+            if base is None:
+                raise FileNotFoundError(f"There is no library folder for '{sel.slot}'.")
+            dest = base / name
+            dest.mkdir(parents=True, exist_ok=True)
+            for e in sel.files:
+                out = dest / target_filename(sel.slot, sel.part, e, sel.target)
+                shutil.copy2(e.path, out)
+                written.setdefault(sel.slot, []).append(out)
+        return written
 
     def clear_cache(self):
         self._variant_cache.clear()

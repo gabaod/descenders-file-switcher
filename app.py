@@ -39,8 +39,9 @@ def style_sheet(dark: bool) -> str:
     QWidget {{ color: {fg}; font-family: 'Segoe UI'; font-size: 10pt; }}
     QGroupBox {{ font-weight: 600; border: 1px solid {border}; margin-top: 10px; padding-top: 8px; }}
     QGroupBox::title {{ subcontrol-origin: margin; left: 8px; padding: 0 3px; }}
-    QListWidget, QPlainTextEdit, QLineEdit, QDoubleSpinBox, QComboBox {{
+    QListWidget, QPlainTextEdit, QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox, QTableWidget {{
         background: {panel}; border: 1px solid {border}; }}
+    QHeaderView::section {{ background: {NAVY}; color: white; font-weight: 700; padding: 4px; border: none; }}
     QListWidget::item:selected {{ background: {'#334155' if dark else '#dbeafe'}; }}
     QLabel#colHeader {{ background: {NAVY}; color: white; font-weight: 700; padding: 6px; }}
     QLabel#status {{ background: {'#4d3b00' if dark else '#fef3c7'}; padding: 8px; }}
@@ -295,6 +296,8 @@ class MainWindow(QMainWindow):
         cols.setSpacing(3)
         vc = QVBoxLayout()
         vh = QLabel("Variant")
+        vh.setToolTip("Row number for hotkeys: press a slot letter, then a number from this column "
+                      "(e.g. B1 equips row 1 of the Bike column).")
         vh.setObjectName("colHeader")
         vh.setAlignment(Qt.AlignCenter)
         vc.addWidget(vh)
@@ -653,13 +656,21 @@ class MainWindow(QMainWindow):
 
     # ---- texture browser ---------------------------------------------------------------
     def open_textures(self):
-        if self.tex_win is not None and self.tex_win.isVisible():
-            self.tex_win.raise_()
-            self.tex_win.activateWindow()
-            return
-        self.tex_win = texture_browser.TextureBrowser(self.lib, self, self.focus_slot)
-        self.tex_win.show_in_3d.connect(self._show_from_browser)
-        self.tex_win.show()                       # non-modal: keep using the main window while it is open
+        w = self.tex_win
+        if w is not None and list(w.cat_buttons) != self.slots:      # categories changed -> start fresh
+            w.deleteLater()
+            w = self.tex_win = None
+        if w is None:
+            w = self.tex_win = texture_browser.TextureBrowser(self.lib, self, self.focus_slot)
+            w.show_in_3d.connect(self._show_from_browser)
+            w.preview_build.connect(self._preview_build)
+            w.pack_built.connect(self._pack_built)
+        else:                                      # re-opened: keep the picks, rescan the library
+            w.lib = self.lib
+            w.rescan()
+        w.show()                                   # non-modal: keep using the main window while it is open
+        w.raise_()
+        w.activateWindow()
 
     def _sync_texture_window(self):
         w = self.tex_win
@@ -669,7 +680,50 @@ class MainWindow(QMainWindow):
             w.close()
         else:
             w.lib = self.lib
-            w.select_slot(w.slot)
+            w.rescan()
+
+    def _preview_build(self, mapping: dict):
+        """Show the browser's current picks on the 3D models (nothing is written to disk)."""
+        if self.viewer is None or self.stack.currentIndex() != 1:
+            self.say("3D models are not loaded - import them first (Settings).")
+            return
+        for slot, tex in mapping.items():
+            merged = dict(self._texset(slot) or {})
+            merged.update(tex)
+            self.viewer.set_slot_textures(slot, merged)
+        for combo, a, b in ((self.cmb_jersey, "Jersey_Long", "Jersey_Short"), (self.cmb_legs, "Pants", "Shorts")):
+            if (a in mapping) != (b in mapping):                 # only one of the pair picked -> show that one
+                combo.setCurrentText(a if a in mapping else b)
+        if "Bike" in mapping:
+            self.viewer.update()
+        self.say("Showing your picked textures in 3D (not saved yet). Click any pack to go back.")
+        self.raise_()
+        self.activateWindow()
+
+    def _pack_built(self, name: str, slots: list, equip: bool, loadout: bool):
+        self.log(f"Built pack '{name}' in: {', '.join(slots)}")
+        self.refresh()
+        # Jersey Long/Short and Pants/Shorts can't be worn together: the one just built takes over
+        rivals = [r for r in (core.rival_of(s) for s in slots) if r and r not in slots and r in self.slots]
+        if equip:
+            for slot in slots:
+                self.equip(slot, name)
+            for r in rivals:
+                if self.active.get(r) not in (None, ORIGINAL):
+                    self.equip(r, ORIGINAL)
+                    self.log(f"{r} cleared - replaced by the new {core.rival_of(r)} pack.")
+        if loadout:
+            snap = self.lib.snapshot()
+            for slot in slots:
+                snap[slot] = name
+            for r in rivals:
+                snap[r] = ORIGINAL
+            self.cfg["loadouts"][name] = snap
+            self.cfg["active_loadout"] = name if equip else self.cfg["active_loadout"]
+            self.cfg.save()
+            self.populate()
+            self.log(f"Saved loadout '{name}'")
+        self.say(f"Pack '{name}' built" + (" and equipped" if equip else "") + ".")
 
     def _show_from_browser(self, slot, pack, index):
         self.focus_slot = slot
