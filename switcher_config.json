@@ -1,0 +1,41 @@
+{
+    "enable_hotkeys": true,
+    "hotkeys": {
+        "Bike": "B",
+        "Goggles": "G",
+        "Helmet": "H",
+        "Jersey_Long": "L",
+        "Jersey_Short": "J",
+        "Pants": "N",
+        "Shorts": "S",
+        "Custom": "C",
+        "CustomGear": "X"
+    },
+    "custom_slot": {
+        "folder_name": "custom",
+        "target": ""
+    },
+    "saved_active": {
+        "Jersey_Long": "Black"
+    },
+    "active_loadout": "",
+    "active_overrides": {
+        "Goggles": 1
+    },
+    "dark_mode": false,
+    "loadouts": {},
+    "root_dir": "",
+    "blender_exe": "C:\\Program Files\\Blender Foundation\\Blender 5.2\\blender.exe",
+    "bike_models": {
+        "Original": "bike_hardtail"
+    },
+    "rider": {
+        "bike_hardtail": [
+            -0.3,
+            0.0,
+            0.0,
+            0.0
+        ]
+    },
+    "custom_applied": []
+}
