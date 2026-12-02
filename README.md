@@ -1,4 +1,5 @@
 # Descenders Simple File Switcher (Python)
+based off of grzess888 - DSFS Dev / DESC 3rd  Simple File Switcher.
 
 ## Run
 Double-click `run_switcher.bat` (or `python app.py`). On start it reads `requirements.txt` and
