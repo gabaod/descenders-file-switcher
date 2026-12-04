@@ -10,12 +10,12 @@ import bootstrap
 bootstrap.ensure_requirements()          # installs anything from requirements.txt that is missing
 
 from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QSurfaceFormat
+from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPixmap, QSurfaceFormat
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
-                               QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QListView, QListWidget, QListWidgetItem, QMainWindow, QMenu,
-                               QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QStackedWidget,
-                               QVBoxLayout, QWidget)
+                               QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
+                               QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem,
+                               QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
+                               QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 import switcher_core as core
 import texture_browser
@@ -214,6 +214,55 @@ class SettingsDialog(QDialog):
         self.accept()
 
 
+class PartMapDialog(QDialog):
+    """Tell the app which mesh of the character is the goggles / helmet / jersey ... (saved per model)."""
+    GEAR = ["Goggles", "Helmet", "Jersey_Long", "Jersey_Short", "Pants", "Shorts"]
+
+    def __init__(self, model, overrides: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Map parts - {model.key}")
+        self.resize(760, 420)
+        self.model = model
+        lay = QVBoxLayout(self)
+        info = QLabel("Each mesh of the character model is listed below. Choose which texture slot it should "
+                      "show. \"Auto\" uses the object name; choose \"None\" for body, gloves, shoes and "
+                      "anything else that should stay a plain colour.")
+        info.setWordWrap(True)
+        lay.addWidget(info)
+        self.tbl = QTableWidget(len(model.parts), 4)
+        self.tbl.setHorizontalHeaderLabels(["Object", "Material", "Triangles", "Shows texture of"])
+        hh = self.tbl.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        hh.setSectionResizeMode(1, QHeaderView.Stretch)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.tbl.verticalHeader().setVisible(False)
+        self.combos = []
+        for r, p in enumerate(model.parts):
+            for c, txt in enumerate(((p.obj or "(unknown)") + ("   [hidden in Blender]" if p.hidden else ""),
+                                     p.material, str(len(p.idx) // 3))):
+                it = QTableWidgetItem(txt)
+                it.setFlags(Qt.ItemIsEnabled)
+                self.tbl.setItem(r, c, it)
+            cb = QComboBox()
+            cb.addItem(f"Auto ({(p.auto[0] or 'none').replace('_', ' ')})", None)
+            cb.addItem("None (plain colour)", "")
+            for s in self.GEAR:
+                cb.addItem(s.replace("_", " "), s)
+            if p.pid in overrides:
+                i = cb.findData(overrides[p.pid])
+                cb.setCurrentIndex(max(i, 0))
+            self.tbl.setCellWidget(r, 3, cb)
+            self.combos.append((p.pid, cb))
+        lay.addWidget(self.tbl, 1)
+        b = btn("SAVE MAPPING", "#10b981")
+        b.clicked.connect(self.accept)
+        lay.addWidget(b, alignment=Qt.AlignCenter)
+
+    def result_map(self) -> dict:
+        return {pid: cb.currentData() for pid, cb in self.combos if cb.currentData() is not None}
+
+
 class SaveLoadoutDialog(QDialog):
     def __init__(self, snapshot: dict, parent=None):
         super().__init__(parent)
@@ -248,6 +297,7 @@ class MainWindow(QMainWindow):
         self.root_path = Path(self.cfg["root_dir"]) if self.cfg["root_dir"] else root
         self.lib = Library(self.root_path, self.cfg, self.models_dir)
         self.slots: list[str] = list(self.lib.slots)
+        self.bikes, self.chars, self.char = {}, {}, None
         self.tex_win = None
         self.active: dict[str, str | None] = {}
         self.preview: dict[str, str] = {}
@@ -402,6 +452,22 @@ class MainWindow(QMainWindow):
         self.chk_rider.setChecked(True)
         self.chk_rider.setFocusPolicy(Qt.NoFocus)
         self.chk_rider.toggled.connect(self._viewer_options)
+        self.cmb_rider = QComboBox()
+        self.cmb_rider.setFocusPolicy(Qt.NoFocus)
+        self.cmb_rider.currentTextChanged.connect(self._rider_model_changed)
+        self.cmb_skin = QComboBox()
+        self.cmb_skin.setFocusPolicy(Qt.NoFocus)
+        if viewer3d is not None:
+            for name, (r, g, b) in viewer3d.SKIN_TONES:
+                pm = QPixmap(18, 18)
+                pm.fill(QColor(int(r * 255), int(g * 255), int(b * 255)))
+                self.cmb_skin.addItem(QIcon(pm), name)
+            self.cmb_skin.setCurrentIndex(min(max(int(self.cfg["skin_tone"]), 0), self.cmb_skin.count() - 1))
+        self.cmb_skin.currentIndexChanged.connect(self._skin_changed)
+        bar.addWidget(QLabel("Skin tone:"), 2, 0)
+        bar.addWidget(self.cmb_skin, 2, 1, 1, 4)
+        bar.addWidget(QLabel("Rider model:"), 1, 0)
+        bar.addWidget(self.cmb_rider, 1, 1, 1, 4)
         bar.addWidget(QLabel("Bike model:"), 0, 0)
         bar.addWidget(self.cmb_bike, 0, 1)
         bar.addWidget(self.chk_rider, 0, 2)
@@ -427,6 +493,12 @@ class MainWindow(QMainWindow):
         rb.setFocusPolicy(Qt.NoFocus)
         rb.clicked.connect(lambda: self.viewer and self.viewer.mouseDoubleClickEvent(None))
         pr.addWidget(rb)
+        mp = QPushButton("Map parts…")
+        mp.setStyleSheet("QPushButton{background:#64748b;padding:4px 10px}")
+        mp.setFocusPolicy(Qt.NoFocus)
+        mp.setToolTip("Choose which mesh of the character is the goggles, helmet, jersey, pants...")
+        mp.clicked.connect(self.open_part_map)
+        pr.addWidget(mp)
         V.addLayout(pr)
 
         self.stack = QStackedWidget()
@@ -523,10 +595,12 @@ class MainWindow(QMainWindow):
                                      "\n\nRun:  pip install PyOpenGL numpy")
             self.stack.setCurrentIndex(0)
             return
-        bikes, char, errs = viewer3d.load_models_dir(self.models_dir)
+        bikes, chars, errs = viewer3d.load_models_dir(self.models_dir, self.cfg["part_map"])
         for e in errs:
             self.log("Model error: " + e)
-        self.bikes, self.char = bikes, char
+        self.bikes, self.chars = bikes, chars
+        char = chars.get(self.cfg["rider_model"]) or next(iter(chars.values()), None)
+        self.char = char
         if not bikes and char is None:
             self.placeholder.setText("No 3D models found yet.\n\nOpen Settings → set the Blender path → "
                                      "IMPORT .BLEND MODELS… and pick your bike(s) and character .blend files.")
@@ -538,8 +612,24 @@ class MainWindow(QMainWindow):
         self.cmb_bike.clear()
         self.cmb_bike.addItems(list(bikes))
         self.cmb_bike.blockSignals(False)
-        self.viewer.set_options(dark=self.cfg["dark_mode"])
-        self.log(f"Loaded 3D models: {', '.join(list(bikes) + ([char.key] if char else []))}")
+        self.cmb_rider.blockSignals(True)
+        self.cmb_rider.clear()
+        self.cmb_rider.addItems(list(chars))
+        if char is not None:
+            self.cmb_rider.setCurrentText(char.key)
+        self.cmb_rider.blockSignals(False)
+        self.viewer.set_options(dark=self.cfg["dark_mode"], skin=viewer3d.SKIN_TONES[self.cmb_skin.currentIndex()][1])
+        self._sync_combos()
+        if char is not None:
+            miss = [s for s in ("Goggles", "Helmet", "Jersey_Long", "Jersey_Short", "Pants", "Shorts")
+                    if s not in char.slots]
+            if miss:
+                self.log("Character model has no mesh for: " + ", ".join(miss) +
+                         "  (use Map parts… if a mesh is mis-detected)")
+        for m in chars.values():
+            self.log(f"Rider '{m.key}': " + "; ".join(f"{p.obj or p.material} → {p.slot or 'plain'}"
+                                                      for p in m.parts))
+        self.log(f"Loaded 3D models: {', '.join(list(bikes) + list(chars))}")
 
     # ---- clicks / hotkeys -------------------------------------------------------------
     def on_click(self, slot, item):
@@ -758,7 +848,14 @@ class MainWindow(QMainWindow):
         slot = self.focus_slot
         pack = self.preview.get(slot, ORIGINAL)
         eq = "" if pack == self.active.get(slot) else "  - not equipped"
-        self.prev_label.setText(f"{slot}: {pack}{eq}")
+        warn = ""
+        if viewer3d is not None and self.char is not None and slot in viewer3d.GEAR_SLOTS \
+                and slot not in self.char.slots:
+            others = [k for k, m in self.chars.items() if slot in m.slots]
+            warn = (f"   ⚠ rider '{self.char.key}' has no {slot.replace('_', ' ')} mesh"
+                    + (f" - switch Rider model to '{others[0]}'" if others else ""))
+        self.prev_label.setText(f"{slot}: {pack}{eq}{warn}")
+        self.prev_label.setStyleSheet("color:#dc2626" if warn else "")
         self.b_apply.setEnabled(pack != self.active.get(slot))
 
         self.var_list.clear()
@@ -774,11 +871,15 @@ class MainWindow(QMainWindow):
 
         if self.viewer is None or self.stack.currentIndex() != 1:
             return
-        if slot == "Jersey_Long" or slot == "Jersey_Short":
+        have = self.viewer.char_slots if self.char is not None else None
+        if slot in ("Jersey_Long", "Jersey_Short", "Pants", "Shorts") and have is not None and slot not in have:
+            self.say(f"This character model has no {slot.replace('_', ' ')} mesh, so that texture can't be "
+                     f"shown on it (the textures themselves are fine).")
+        elif slot in ("Jersey_Long", "Jersey_Short"):
             self.cmb_jersey.blockSignals(True)
             self.cmb_jersey.setCurrentText(slot)
             self.cmb_jersey.blockSignals(False)
-        if slot in ("Pants", "Shorts"):
+        elif slot in ("Pants", "Shorts"):
             self.cmb_legs.blockSignals(True)
             self.cmb_legs.setCurrentText(slot)
             self.cmb_legs.blockSignals(False)
@@ -795,6 +896,50 @@ class MainWindow(QMainWindow):
             if s != "Custom":
                 self.viewer.set_slot_textures(s, self._texset(s))
         self._viewer_options()
+
+    def _sync_combos(self):
+        """Grey out jersey/legs options the character model has no mesh for."""
+        have = self.viewer.char_slots if (self.viewer is not None and self.char is not None) else None
+        for combo in (self.cmb_jersey, self.cmb_legs):
+            model = combo.model()
+            for i in range(combo.count()):
+                model.item(i).setEnabled(have is None or not have or combo.itemText(i) in have)
+            if have and combo.currentText() not in have:
+                for i in range(combo.count()):
+                    if combo.itemText(i) in have:
+                        combo.setCurrentIndex(i)
+                        break
+
+    def _skin_changed(self, i):
+        if self.viewer is None or i < 0:
+            return
+        self.cfg["skin_tone"] = i
+        self.cfg.save()
+        self.viewer.set_options(skin=viewer3d.SKIN_TONES[i][1])
+
+    def _rider_model_changed(self, key):
+        if not key or key not in self.chars or self.viewer is None:
+            return
+        self.char = self.chars[key]
+        self.cfg["rider_model"] = key
+        self.cfg.save()
+        self.viewer.set_character(self.char)
+        self._sync_combos()
+        self.update_preview()
+
+    def open_part_map(self):
+        if self.viewer is None or self.char is None:
+            self.say("No character model is loaded.")
+            return
+        d = PartMapDialog(self.char, self.cfg["part_map"].get(self.char.key, {}), self)
+        if d.exec():
+            m = d.result_map()
+            self.cfg["part_map"][self.char.key] = m
+            self.cfg.save()
+            self.char.classify(m)
+            self._sync_combos()
+            self.update_preview()
+            self.log(f"Part mapping saved for {self.char.key}.")
 
     def _variant_clicked(self, item):
         slot = self.focus_slot

@@ -64,22 +64,30 @@ def _corner_normals(me, n_loops):
 
 
 def collect_objects():
-    objs = [o for o in bpy.data.objects if o.type == "MESH"]
-    visible = []
-    for o in objs:
+    """Every mesh object as (object, hidden_in_blender). Hidden ones are exported too (and flagged), because
+    e.g. a hidden Shorts mesh is still needed for the shorts preview. The app ignores hidden parts that it
+    can't place on a clothing slot."""
+    out = []
+    for o in bpy.data.objects:
+        if o.type != "MESH":
+            continue
         try:
-            hidden = o.hide_get() or o.hide_viewport
+            hidden = bool(o.hide_get() or o.hide_viewport or not o.visible_get())
         except Exception:
-            hidden = o.hide_viewport
-        if not hidden:
-            visible.append(o)
+            hidden = bool(o.hide_viewport)
+        out.append((o, hidden))
     # Keep only the highest detail level when LODs exist
     lod = re.compile(r"_?LOD(\d+)$", re.I)
-    with_lod = [o for o in visible if lod.search(o.name)]
-    if with_lod:
-        visible = [o for o in visible
-                   if not lod.search(o.name) or int(lod.search(o.name).group(1)) == 0]
-    return visible
+    if any(lod.search(o.name) for o, _ in out):
+        kept = []
+        for o, h in out:
+            m = lod.search(o.name)
+            if m and int(m.group(1)) != 0:
+                print(f"[export]   skipped {o.name} (lower detail LOD)")
+            else:
+                kept.append((o, h))
+        out = kept
+    return out
 
 
 def export_object(ob, dg):
@@ -171,22 +179,34 @@ def main():
     objs = collect_objects()
     print(f"[export] {name}: {len(objs)} mesh objects")
 
-    merged = {}          # material -> list of (pos, nrm, uv)
-    for ob in objs:
-        parts = export_object(ob, dg)
-        print(f"[export]   {ob.name}: " + ", ".join(f"{m}={len(v[0]) // 3} tris" for m, v in parts.items()))
+    merged = {}          # (object name, material) -> list of (pos, nrm, uv)
+    hidden_objs = set()
+    for ob, hidden in objs:
+        try:
+            parts = export_object(ob, dg)
+        except Exception as e:
+            print(f"[export]   SKIPPED {ob.name}: {e}")
+            continue
+        if not parts:
+            print(f"[export]   skipped {ob.name} (no faces)")
+            continue
+        print(f"[export]   {ob.name}: " + ", ".join(f"{m}={len(v[0]) // 3} tris" for m, v in parts.items())
+              + ("   [hidden in Blender - exported anyway]" if hidden else ""))
+        if hidden:
+            hidden_objs.add(ob.name)
         for m, v in parts.items():
-            merged.setdefault(m, []).append(v)
+            merged.setdefault((ob.name, m), []).append(v)
 
     arrays, parts_meta = {}, []
     all_pos = []
-    for i, (mat, chunks) in enumerate(sorted(merged.items())):
+    for i, ((obname, mat), chunks) in enumerate(sorted(merged.items())):
         pos = np.concatenate([c[0] for c in chunks])
         nrm = np.concatenate([c[1] for c in chunks])
         uv = np.concatenate([c[2] for c in chunks])
         p, n, u, idx = weld(pos, nrm, uv)
         arrays[f"pos_{i}"], arrays[f"nrm_{i}"], arrays[f"uv_{i}"], arrays[f"idx_{i}"] = p, n, u, idx
-        parts_meta.append({"material": mat, "triangles": int(len(idx) // 3)})
+        parts_meta.append({"material": mat, "object": obname, "hidden": obname in hidden_objs,
+                           "triangles": int(len(idx) // 3)})
         all_pos.append(p)
 
     if not parts_meta:

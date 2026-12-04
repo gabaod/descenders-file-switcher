@@ -48,6 +48,9 @@ DEFAULT_CONFIG = {
     "blender_exe": "",
     "bike_models": {},         # bike pack name -> model key (e.g. "bike_downhill")
     "rider": {},               # bike model key -> [x, y, z, yaw_degrees]
+    "skin_tone": 3,            # index into viewer3d.SKIN_TONES
+    "rider_model": "",         # which rider model (npz key) to show when there are several
+    "part_map": {},            # model key -> {"object|material": slot name, or "" = fixed colour}
     "custom_applied": [],      # files copied into the custom target (so they can be undone)
 }
 

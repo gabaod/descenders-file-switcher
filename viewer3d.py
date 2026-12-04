@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -15,31 +16,67 @@ GEAR_SLOTS = ("Goggles", "Helmet", "Jersey_Long", "Jersey_Short", "Pants", "Shor
 
 # flat colours for things that have no swappable texture
 FIXED_COLORS = [("character_base", (0.80, 0.62, 0.50)), ("glove", (0.14, 0.14, 0.15)),
-                ("shoe", (0.10, 0.10, 0.11))]
+                ("shoe", (0.10, 0.10, 0.11)), ("sneaker", (0.10, 0.10, 0.11)),
+                ("superstar", (0.92, 0.92, 0.92))]
+
+# 10 natural skin tones (light -> deep) for the rider's body
+SKIN_TONES = [("Porcelain", (0.96, 0.84, 0.76)), ("Fair", (0.93, 0.78, 0.67)), ("Light", (0.88, 0.70, 0.58)),
+              ("Light Tan", (0.80, 0.62, 0.50)), ("Medium", (0.76, 0.55, 0.41)), ("Olive", (0.70, 0.52, 0.36)),
+              ("Tan", (0.62, 0.43, 0.30)), ("Brown", (0.52, 0.35, 0.25)), ("Deep Brown", (0.38, 0.25, 0.18)),
+              ("Espresso", (0.27, 0.17, 0.12))]
+DEFAULT_SKIN = 3
+
+UNKNOWN = object()          # "can't tell which slot this part belongs to"
+# object-name words that mean "this is NOT a swappable item" (body, hands, shoes)
+NEGATIVE_TOKENS = ("glove", "shoe", "sneaker", "superstar", "character_base", "body")
+# object-name words -> slot (jersey/shorts are tested before 'pants' etc. so "jersey_short" never reads as "shorts")
+GEAR_TOKENS = (("Jersey_Long", ("jersey_long", "jerseylong", "long_jersey")),
+               ("Jersey_Short", ("jersey_short", "jerseyshort", "short_jersey")),
+               ("Shorts", ("shorts",)), ("Pants", ("pants", "trouser")),
+               ("Goggles", ("goggle",)), ("Helmet", ("helmet",)))
 DEFAULT_COLOR = (0.45, 0.46, 0.50)
 ORIGINAL_COLOR = (0.72, 0.72, 0.74)
 
 
-def classify(material: str):
-    """material name -> (slot, texture key) or (None, None)."""
-    m = material.lower()
+def _slot_by_tokens(text: str, table=None):
+    for slot, toks in (table or GEAR_TOKENS):
+        if any(t in text for t in toks):
+            return slot
+    return None
+
+
+def classify(material: str, obj: str = ""):
+    """(material, object name) -> (slot, texture key), (None, None) for fixed parts, or UNKNOWN.
+
+    Bike parts are recognised by material (frame_MAT ...). For the rider: body/gloves/shoes are excluded by
+    OBJECT name first (they often reuse a garment's material), then the MATERIAL name decides, then the object
+    name. Neither is always right in custom models, so Map parts... can override any part."""
+    m = re.sub(r"\.\d+$", "", material.lower())
     if m.endswith("_mat"):
         m = m[:-4]
     if m in BIKE_KEYS:
         return "Bike", m
-    for s in GEAR_SLOTS:
+    if obj:
+        low = obj.lower()
+        if any(t in low for t in NEGATIVE_TOKENS):
+            return None, None
+        slot = _slot_by_tokens(m) or _slot_by_tokens(low)
+        return (slot, "D") if slot else UNKNOWN
+    for s in GEAR_SLOTS:                      # older exports without object names
         if m.startswith(s.lower()):
             return s, "D"
     return None, None
 
 
 class Part:
-    def __init__(self, material, pos, nrm, uv, idx):
-        self.material = material
+    def __init__(self, material, pos, nrm, uv, idx, obj="", hidden=False):
+        self.material, self.obj, self.hidden = material, obj, hidden
+        self.pid = f"{obj}|{material}"
         self.pos, self.nrm, self.uv, self.idx = pos, nrm, uv, idx
-        self.slot, self.key = classify(material)
-        low = material.lower()
+        self.slot, self.key, self.auto = None, None, (None, None)
+        low = (obj + " " + material).lower()
         self.color = next((c for k, c in FIXED_COLORS if k in low), DEFAULT_COLOR)
+        self.is_skin = "character_base" in low           # the body: coloured by the skin-tone setting
 
 
 class Model:
@@ -47,6 +84,33 @@ class Model:
         self.key, self.meta, self.parts = key, meta, parts
         allp = np.concatenate([p.pos for p in parts])
         self.bmin, self.bmax = allp.min(axis=0), allp.max(axis=0)
+        self.classify({})
+
+    def classify(self, overrides: dict | None = None):
+        """Decide which slot each part belongs to. overrides: {part id: slot name, or "" for fixed colour}."""
+        overrides = overrides or {}
+        res = {p.pid: classify(p.material, p.obj) for p in self.parts}
+        is_bike = any(r is not UNKNOWN and r[0] == "Bike" for r in res.values())
+        unknown = [p for p in self.parts if res[p.pid] is UNKNOWN and not p.hidden]
+        taken = {r[0] for r in res.values() if r is not UNKNOWN and r[0]}
+        # one unrecognised object and exactly one of goggles/helmet still unplaced: that object is it
+        if not is_bike and not self.key.lower().startswith("bike") and len(unknown) == 1:
+            free = [s for s in ("Goggles", "Helmet") if s not in taken]
+            if len(free) == 1:
+                res[unknown[0].pid] = (free[0], "D")
+        for p in self.parts:
+            r = res[p.pid]
+            p.auto = (None, None) if r is UNKNOWN else r
+            if p.pid in overrides:
+                ov = overrides[p.pid]
+                r = (ov, "D") if ov else (None, None)
+            elif r is UNKNOWN:
+                r = (None, None)
+            p.slot, p.key = r
+
+    @property
+    def slots(self) -> set:
+        return {p.slot for p in self.parts if p.slot}
 
     @property
     def triangles(self):
@@ -62,13 +126,13 @@ def load_model(path: Path) -> Model:
                               np.ascontiguousarray(d[f"pos_{i}"], np.float32),
                               np.ascontiguousarray(d[f"nrm_{i}"], np.float32),
                               np.ascontiguousarray(d[f"uv_{i}"], np.float32),
-                              np.ascontiguousarray(d[f"idx_{i}"], np.uint32)))
+                              np.ascontiguousarray(d[f"idx_{i}"], np.uint32), pm.get("object", ""), pm.get("hidden", False)))
     return Model(path.stem, meta, parts)
 
 
-def load_models_dir(folder: Path):
-    """-> (bikes {key: Model}, character Model | None, error messages)"""
-    bikes, char, errs = {}, None, []
+def load_models_dir(folder: Path, part_map: dict | None = None):
+    """-> (bikes {key: Model}, riders {key: Model}, error messages)"""
+    bikes, chars, errs = {}, {}, []
     if folder and Path(folder).is_dir():
         for f in sorted(Path(folder).glob("*.npz")):
             try:
@@ -76,11 +140,13 @@ def load_models_dir(folder: Path):
             except Exception as e:
                 errs.append(f"{f.name}: {e}")
                 continue
-            if f.stem.lower().startswith("char"):
-                char = m
-            elif any(p.slot == "Bike" for p in m.parts) or f.stem.lower().startswith("bike"):
+            m.classify((part_map or {}).get(m.key, {}))
+            # decide by content, not just by file name: anything with bike parts is a bike, the rest is the rider
+            if any(p.slot == "Bike" for p in m.parts) or f.stem.lower().startswith("bike"):
                 bikes[m.key] = m
-    return bikes, char, errs
+            else:
+                chars[m.key] = m
+    return bikes, chars, errs
 
 
 def guess_bike_model(pack: str, keys: list[str]) -> str | None:
@@ -138,6 +204,7 @@ class PreviewGL(QOpenGLWidget):
         self.show_rider = True
         self.rider = (0.0, 0.0, 0.0, 0.0)
         self.dark = False
+        self.skin = SKIN_TONES[DEFAULT_SKIN][1]
         self.az, self.el, self.dist = -55.0, 18.0, 4.0
         self.target = np.array([0.0, 0.0, 0.5], np.float32)
         self._tex_cache: dict = {}
@@ -152,6 +219,10 @@ class PreviewGL(QOpenGLWidget):
             self.bike_key = next(iter(bikes), None)
         self.frame()
 
+    def set_character(self, model):
+        self.character = model
+        self.frame()
+
     def set_bike(self, key, reframe=True):
         if key != self.bike_key:
             self.bike_key = key
@@ -163,7 +234,9 @@ class PreviewGL(QOpenGLWidget):
         self.slot_tex[slot] = texset
         self.update()
 
-    def set_options(self, jersey=None, legs=None, show_rider=None, rider=None, dark=None):
+    def set_options(self, jersey=None, legs=None, show_rider=None, rider=None, dark=None, skin=None):
+        if skin is not None:
+            self.skin = tuple(skin)
         if jersey:
             self.jersey = jersey
         if legs:
@@ -239,11 +312,25 @@ class PreviewGL(QOpenGLWidget):
         self._tex_cache[path] = (stamp, tid)
         return tid
 
+    @property
+    def char_slots(self) -> set:
+        return self.character.slots if self.character is not None else set()
+
+    def _effective(self, a, b, choice):
+        """Which of a pair to show. If the model has no mesh for the chosen one, keep showing the other."""
+        have = self.char_slots
+        if choice in have:
+            return choice
+        other = b if choice == a else a
+        return other if other in have else choice
+
     def _hidden(self, part: Part) -> bool:
+        if part.hidden and part.slot in (None, "Bike"):      # hidden in Blender and not a clothing slot: skip
+            return True
         if part.slot in ("Jersey_Long", "Jersey_Short"):
-            return part.slot != self.jersey
+            return part.slot != self._effective("Jersey_Long", "Jersey_Short", self.jersey)
         if part.slot in ("Pants", "Shorts"):
-            return part.slot != self.legs
+            return part.slot != self._effective("Pants", "Shorts", self.legs)
         return False
 
     def _draw_model(self, model: Model, gl):
@@ -264,7 +351,11 @@ class PreviewGL(QOpenGLWidget):
                 gl.glColor3f(1, 1, 1)
             else:
                 gl.glDisable(gl.GL_TEXTURE_2D)
-                gl.glColor3f(*(ORIGINAL_COLOR if part.slot else part.color))
+                if part.is_skin and not part.slot:
+                    col = self.skin
+                else:
+                    col = ORIGINAL_COLOR if part.slot else part.color
+                gl.glColor3f(*col)
             gl.glVertexPointer(3, gl.GL_FLOAT, 0, part.pos)
             gl.glNormalPointer(gl.GL_FLOAT, 0, part.nrm)
             gl.glTexCoordPointer(2, gl.GL_FLOAT, 0, part.uv)
